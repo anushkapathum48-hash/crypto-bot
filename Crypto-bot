@@ -1,0 +1,200 @@
+import json
+import requests
+import websocket
+from datetime import datetime
+import pytz
+
+# =====================================================================
+# 1. TOP 10 VOLUME COINS & AUTO SUPPORT (24H LOW SWEEP LEVEL)
+# =====================================================================
+def get_top_10_coins_with_macro_data():
+    print("🔄 Binance Futures වල Volume වැඩිම Coins 10 සහ Auto Levels සොයමින්...")
+    url = "https://fapi.binance.com/fapi/v1/ticker/24hr"
+    try:
+        response = requests.get(url).json()
+        usdt_pairs = [item for item in response if item['symbol'].endswith('USDT')]
+        sorted_pairs = sorted(usdt_pairs, key=lambda x: float(x['quoteVolume']), reverse=True)
+        
+        top_10 = sorted_pairs[:10]
+        tracked_data = {}
+        
+        print("\n--- 🔥 STRATEGY ACTIVE ON TOP 10 COINS ---")
+        for item in top_10:
+            symbol = item['symbol']
+            low_24h = float(item['lowPrice']) # 24h Low = Swing Low Liquidity Pool (Sweep Level)
+            high_24h = float(item['highPrice'])
+            
+            # Whales Absorption Threshold Setup (කාසියෙන් කාසියට සීමාවන් වෙනස් වේ)
+            threshold = 5.0 if "BTC" in symbol else (50.0 if "ETH" in symbol else 500.0)
+            
+            tracked_data[symbol] = {
+                "support": low_24h,
+                "resistance": high_24h,
+                "is_swept": False,
+                "absorption_vol": 0.0,
+                "threshold": threshold,
+                "highest_vol_in_sweep": 0.0,
+                "initial_oi": 0.0,
+                "trade_active": False,
+                "entry_price": 0.0,
+                "tp1_hit": False
+            }
+            print(f"📍 {symbol} -> 24h Low (Support): ${low_24h} | Whale Limit Threshold: {threshold}")
+            
+        return tracked_data
+    except Exception as e:
+        print(f"❌ දත්ත ලබාගැනීමට නොහැකි වුණා: {e}")
+        return {}
+
+# බොට් ක්‍රියාත්මක වීමේ මූලික සැකසුම්
+TRACKED_COINS = get_top_10_coins_with_macro_data()
+TOP_10_COINS = list(TRACKED_COINS.keys())
+
+# Binance Futures Combined Stream (aggTrade සහ සජීවී ටිකර් දත්ත දෙකම ලබා ගැනීමට)
+stream_names = [f"{coin.lower()}@aggTrade" for coin in TOP_10_COINS] + [f"{coin.lower()}@ticker" for coin in TOP_10_COINS]
+BINANCE_COMBINED_URL = f"wss://fstream.binance.com/stream?streams={'/'.join(stream_names)}"
+
+# =====================================================================
+# 2. TIME CHECKER (2 පියවර: Session Timings - Sri Lanka Time)
+# =====================================================================
+def is_right_session_time():
+    # ලංකාවේ සැබෑ වේලාව (Asia/Colombo) නිවැරදිව ලබා ගැනීම
+    lk_tz = pytz.timezone('Asia/Colombo')
+    now_lk = datetime.now(lk_tz)
+    current_time = now_lk.strftime("%H:%M")
+    
+    # London Session: 12:30 - 14:30 | New York Session: 18:00 - 20:30 (ලංකාවේ වේලාවෙන්)
+    is_london = "12:30" <= current_time <= "14:30"
+    is_newyork = "18:00" <= current_time <= "20:30"
+    
+    return is_london or is_newyork, current_time
+
+# =====================================================================
+# 3. LIVE ORDER FLOW LOGIC WITH ADVANCED MANAGEMENT
+# =====================================================================
+def on_message(ws, message):
+    combined_data = json.loads(message)
+    stream_type = combined_data.get("stream", "")
+    data = combined_data.get("data", {})
+    symbol = data.get("s")
+    
+    if symbol not in TRACKED_COINS:
+        return
+        
+    coin_status = TRACKED_COINS[symbol]
+    
+    # ------------------------------------------------------------
+    # A. TICKER STREAM (සජීවී මිල සහ TP1 / TP2 / Risk-Free SL කළමනාකරණය)
+    # ------------------------------------------------------------
+    if "@ticker" in stream_type:
+        if coin_status["initial_oi"] == 0.0:
+            coin_status["initial_oi"] = float(data.get("O", 0))
+        
+        # අපගේ Trade එකක් දැනටමත් ක්‍රියාත්මක (Active) නම් පමණක් මෙය බලයි
+        if coin_status["trade_active"]:
+            current_price = float(data.get("c"))
+            
+            # 🎯 [TP 1] - Swing High Liquidity Pool (මිල Entry එකෙන් ~1.5% ක් ඉහළ ගිය විට)
+            if not coin_status["tp1_hit"] and current_price >= coin_status["entry_price"] * 1.015:
+                coin_status["tp1_hit"] = True
+                print(f"💰💰 [TAKE PROFIT 1 HIT - {symbol}] 💰💰")
+                print(f"-> 60% ක Trade ප්‍රමාණයක් සාර්ථකව Close කර ලාභය ලබාගත්තා.")
+                
+                # 🔒 [RISK-FREE STEP] - Stop Loss එක කෙලින්ම Entry මිලට Move කිරීම (Break-even)
+                coin_status["sl_price"] = coin_status["entry_price"]
+                print(f"🔒 Stop Loss එක Entry මිල (${coin_status['entry_price']}) ට සකස් කළා. දැන් මේ Trade එක 100% RISK-FREE!")
+                print("-" * 50)
+                
+            # 🎯 [TP 2] - High Volume Node / POC Target (මිල Entry එකෙන් ~3% ක් ඉහළ ගිය විට)
+            if coin_status["tp1_hit"] and current_price >= coin_status["entry_price"] * 1.03:
+                print(f"🏆🏆 [TAKE PROFIT 2 HIT - {symbol}] 🏆🏆")
+                print(f"-> ඉතිරි 40% ම සම්පූර්ණයෙන්ම ලාභ පිටින් වැසුණා. Trade එක අවසන්!")
+                print("=" * 50)
+                coin_status["trade_active"] = False
+                coin_status["tp1_hit"] = False
+                
+            # 🛑 [STOP LOSS CHECK] - ස්ටොප් ලොස් එක වැදුනේදැයි බැලීම
+            if current_price <= coin_status["sl_price"]:
+                if coin_status["tp1_hit"]:
+                    print(f"ℹ️ [TRADE CLOSED] ඉතිරි 40% බිංදුවකවත් පාඩුවක් නැතිව (Break-even) වැසුණා.")
+                else:
+                    print(f"🛑 [STOP LOSS HIT - {symbol}] Whales ලා Wick Low එක බින්දා. කුඩා පාඩුවකින් වැසුණා: ${current_price}")
+                coin_status["trade_active"] = False
+        return
+
+    # ------------------------------------------------------------
+    # B. AGGTRADE STREAM (3, 4 සහ 5 පියවර: Sweep, Absorption සහ Entry)
+    # ------------------------------------------------------------
+    if "@aggTrade" in stream_type and not coin_status["trade_active"]:
+        current_price = float(data.get("p"))
+        size = float(data.get("q"))
+        is_buyer_maker = data.get("m") 
+        side = "SELL" if is_buyer_maker else "BUY"
+        
+        support_level = coin_status["support"]
+        is_valid_time, lk_time = is_right_session_time()
+        
+        # [3 පියවර: Whales ලාගේ උගුල - Liquidity Sweep (24h Low බිඳීම)]
+        if current_price < support_level:
+            coin_status["is_swept"] = True
+            
+            # [5 පියවර SL]: Hunt/Sweep එක ඇතුළත හැදුණු අඩුම මිල (Lowest Low Wick) එක සටහන් කිරීම
+            if "sweep_low" not in coin_status or current_price < coin_status["sweep_low"]:
+                coin_status["sweep_low"] = current_price
+                
+            # [3 පියවර: Absorption / Iceberg Order මැනීම]
+            if side == "SELL":
+                coin_status["absorption_vol"] += size
+                if size > coin_status["highest_vol_in_sweep"]:
+                    coin_status["highest_vol_in_sweep"] = size
+        
+        # [4 සහ 5 පියවර: මිල නැවත සපෝට් එකෙන් උඩට පැමිණීම - Execution]
+        if coin_status["is_swept"] and current_price >= support_level:
+            # Whales Iceberg එක තහවුරු නම් සහ හරි Session Time එක ඇතුළත සිදුවිය යුතුමයි:
+            if coin_status["absorption_vol"] >= coin_status["threshold"] and is_valid_time:
+                
+                # --- 🎯 5 පියවර: FEARLESS ENTRY & PROTECTED SL ---
+                entry_price = current_price # Retest Zone / VWAP අසල මිල
+                # Stop Loss එක Wick එකේ පතුලට වඩා සුළු සත කිහිපයක් ($0.1% ක්) පහළින් තැබීම
+                stop_loss = coin_status.get("sweep_low", support_level) - (support_level * 0.001) 
+                
+                # Trade එක සක්‍රීය කිරීම
+                coin_status["trade_active"] = True
+                coin_status["entry_price"] = entry_price
+                coin_status["sl_price"] = stop_loss
+                
+                print(f"\n⚡==================================================⚡")
+                print(f"🟢 🔥 [FEARLESS WHALE ENTRY SIGNAL DETECTED!!]")
+                print(f"🪙 COIN         : {symbol}")
+                print(f"⏰ SESSION TIME : {lk_time} (පියවර 2: සාර්ථකයි)")
+                print(f"💥 HUNT / SWEEP : 24h Low Sweep සාර්ථකයි (පියවර 3)")
+                print(f"🐳 ICEBERG VOL  : {coin_status['absorption_vol']:.2f} Absorb කර ඇත (පියවර 4)")
+                print(f"----------------------------------------------------")
+                print(f"🎯 FEARLESS ENTRY PRICE : ${entry_price:.4f} (Retest Zone)")
+                print(f"🛑 PROTECTED STOP LOSS  : ${stop_loss:.4f} (Wick එකට සුළු සත කිහිපයක් පිටින්)")
+                print(f"💰 TARGET TAKE PROFIT 1 : ${entry_price * 1.015:.4f} (60% Close + Risk-Free)")
+                print(f"🏆 TARGET TAKE PROFIT 2 : ${entry_price * 1.030:.4f} (40% Max Profit Node)")
+                print(f"⚠️ RISK WARNING         : ගිණුමෙන් 1% - 2% කට වඩා Risk නොකරන්න!")
+                print(f"⚡==================================================⚡\n")
+                
+            # Variables Reset කිරීම (ඊළඟ දඩයම සඳහා)
+            coin_status["is_swept"] = False
+            coin_status["absorption_vol"] = 0.0
+            coin_status["highest_vol_in_sweep"] = 0.0
+            if "sweep_low" in coin_status: 
+                del coin_status["sweep_low"]
+
+def on_open(ws):
+    print("Binance Futures Advanced Order Flow Stream එකට සාර්ථකව සම්බන්ධ වුණා... [All Systems Nominal]")
+
+def on_error(ws, error):
+    print(f"දෝෂයක් සිදුවුණා: {error}")
+
+if __name__ == "__main__":
+    ws = websocket.WebSocketApp(
+        BINANCE_COMBINED_URL, 
+        on_open=on_open, 
+        on_error=on_error, 
+        on_message=on_message
+    )
+    ws.run_forever()
